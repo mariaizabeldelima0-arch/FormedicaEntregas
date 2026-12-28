@@ -1437,6 +1437,9 @@ export default function EditarRomaneio() {
       }
 
       // Invalidar queries relevantes
+      // Remove o cache dos detalhes deste romaneio para que a tela de detalhes
+      // e a impressão já abram com os dados atualizados (sem precisar de F5)
+      queryClient.removeQueries({ queryKey: ['romaneio', entregaId] });
       queryClient.invalidateQueries({ queryKey: ['entregas'] });
       queryClient.invalidateQueries({ queryKey: ['receitas'] });
 

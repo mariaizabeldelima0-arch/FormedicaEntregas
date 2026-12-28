@@ -267,6 +267,9 @@ export default function DetalhesRomaneio() {
       };
     },
     enabled: !!romaneioId,
+    // Sempre buscar dados atualizados ao abrir a tela (evita mostrar/imprimir dados antigos)
+    staleTime: 0,
+    refetchOnMount: 'always',
   });
 
   // Log de debug para ver o que está acontecendo
