@@ -4,6 +4,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
 import { theme } from '@/lib/theme';
 import { supabase } from '@/api/supabaseClient';
+import { ajustarPortoBelo, regraPortoBeloVale, valorPortoBelo } from '@/lib/valorPortoBelo';
 import { useQueryClient } from '@tanstack/react-query';
 import { ChevronLeft, AlertTriangle } from 'lucide-react';
 import { CustomDropdown } from '@/components/CustomDropdown';
@@ -371,6 +372,10 @@ export default function EditarRomaneio() {
 
   const [errors, setErrors] = useState({});
   const [isEntregaUnica, setIsEntregaUnica] = useState(false);
+  // Regiões das outras entregas do Bruno no mesmo dia e período (regra de Porto Belo)
+  const [regioesDoPeriodo, setRegioesDoPeriodo] = useState([]);
+  // Motoboy, data e período como estavam antes da edição
+  const grupoOriginalRef = useRef(null);
   const [verificandoEntregaUnica, setVerificandoEntregaUnica] = useState(false);
 
   // Controle de busca e navegação para forma de pagamento
@@ -403,7 +408,7 @@ export default function EditarRomaneio() {
       // Contar entregas do Bruno no mesmo período (excluindo a entrega atual)
       let query = supabase
         .from('entregas')
-        .select('*', { count: 'exact', head: true })
+        .select('regiao')
         .eq('motoboy_id', motoboyData.id)
         .eq('data_entrega', data)
         .eq('periodo', periodo);
@@ -412,10 +417,12 @@ export default function EditarRomaneio() {
         query = query.neq('id', entregaIdAtual);
       }
 
-      const { count: countPeriodo } = await query;
+      const { data: entregasDoPeriodo } = await query;
+
+      setRegioesDoPeriodo((entregasDoPeriodo || []).map(e => e.regiao));
 
       // Só é entrega única se não existe nenhuma outra entrega no período
-      const isUnica = (countPeriodo || 0) === 0;
+      const isUnica = (entregasDoPeriodo || []).length === 0;
       setIsEntregaUnica(isUnica);
       return isUnica;
     } catch (error) {
@@ -545,6 +552,13 @@ export default function EditarRomaneio() {
             }
           : entrega.endereco; // Usar dados da relação se snapshot não existir
 
+        grupoOriginalRef.current = {
+          motoboyNome: entrega.motoboy?.nome,
+          motoboyId: entrega.motoboy_id,
+          data: entrega.data_entrega,
+          periodo: entrega.periodo
+        };
+
         // Preencher formulário com dados da entrega
         setFormData({
           cliente_id: entrega.cliente_id,
@@ -599,43 +613,37 @@ export default function EditarRomaneio() {
           clientesSelecionadosTemp.push(entrega.cliente);
         }
 
-        // Carregar clientes adicionais
-        if (entrega.clientes_adicionais && entrega.clientes_adicionais.length > 0) {
-          const { data: clientesAdicionais, error: errorAdicionais } = await supabase
-            .from('clientes')
-            .select('id, nome, telefone')
-            .in('id', entrega.clientes_adicionais);
+        // Clientes adicionais e endereços de todos eles, buscados ao mesmo tempo
+        const idsAdicionais = entrega.clientes_adicionais || [];
+        const idsClientes = [entrega.cliente?.id, ...idsAdicionais].filter(Boolean);
+        const [resAdicionais, resEnderecos] = await Promise.all([
+          idsAdicionais.length
+            ? supabase.from('clientes').select('id, nome, telefone').in('id', idsAdicionais)
+            : { data: [] },
+          idsClientes.length
+            ? supabase.from('enderecos').select('*').in('cliente_id', idsClientes).order('is_principal', { ascending: false })
+            : { data: [] }
+        ]);
 
-          if (!errorAdicionais && clientesAdicionais) {
-            clientesSelecionadosTemp.push(...clientesAdicionais);
-          }
+        if (!resAdicionais.error && resAdicionais.data) {
+          clientesSelecionadosTemp.push(...resAdicionais.data);
         }
 
         setClientesSelecionados(clientesSelecionadosTemp);
         setBuscarCliente('');
 
-        // Carregar endereços de todos os clientes
-        const todosEnderecosTemp = [];
-        for (const cliente of clientesSelecionadosTemp) {
-          const { data: enderecosCliente, error: errorEnderecos } = await supabase
-            .from('enderecos')
-            .select('*')
-            .eq('cliente_id', cliente.id)
-            .order('is_principal', { ascending: false });
-
-          if (!errorEnderecos && enderecosCliente) {
-            const enderecosComCliente = enderecosCliente.map(end => ({
-              ...end,
-              cliente_nome: cliente.nome
-            }));
-            todosEnderecosTemp.push(...enderecosComCliente);
-          }
-        }
+        // Endereços na ordem dos clientes, o principal de cada um primeiro
+        const enderecosBuscados = resEnderecos.data || [];
+        const todosEnderecosTemp = clientesSelecionadosTemp.flatMap(cliente =>
+          enderecosBuscados
+            .filter(end => end.cliente_id === cliente.id)
+            .map(end => ({ ...end, cliente_nome: cliente.nome }))
+        );
         setTodosEnderecos(todosEnderecosTemp);
 
-        // Carregar endereços do cliente principal (para compatibilidade) - sem auto-selecionar para não sobrescrever a região salva
+        // Endereços do cliente principal (para compatibilidade) - sem auto-selecionar para não sobrescrever a região salva
         if (entrega.cliente_id) {
-          await carregarEnderecosCliente(entrega.cliente_id, false);
+          setClienteEnderecos(enderecosBuscados.filter(end => end.cliente_id === entrega.cliente_id));
         }
 
         // Definir endereço selecionado baseado no endereco_id da entrega
@@ -957,9 +965,19 @@ export default function EditarRomaneio() {
     }
   };
 
+  // null = data anterior à regra nova, vale a tabela antiga
+  const valorPortoBeloDoForm = regraPortoBeloVale(formData.data_entrega)
+    ? valorPortoBelo([...regioesDoPeriodo, 'PORTO BELO'])
+    : null;
+
   // Calcular valor automaticamente (considera entrega única para Bruno)
   const calcularValor = (regiao, motoboy, entregaUnica = isEntregaUnica) => {
     if (regiao === 'OUTRO' || !regiao || !motoboy) return 0;
+
+    // Porto Belo com o Bruno tem regra própria (depende de Itapema no período)
+    if (motoboy === 'Bruno' && regiao === 'PORTO BELO' && valorPortoBeloDoForm !== null) {
+      return valorPortoBeloDoForm;
+    }
 
     // Se for Bruno e entrega única, usar tabela especial
     if (motoboy === 'Bruno' && entregaUnica) {
@@ -980,6 +998,7 @@ export default function EditarRomaneio() {
       verificarEntregaUnicaBruno(formData.data_entrega, formData.periodo, formData.motoboy, entregaId);
     } else {
       setIsEntregaUnica(false);
+      setRegioesDoPeriodo([]);
     }
   }, [formData.motoboy, formData.data_entrega, formData.periodo]);
 
@@ -1002,7 +1021,7 @@ export default function EditarRomaneio() {
         valor_entrega: novoValor
       }));
     }
-  }, [isEntregaUnica]);
+  }, [isEntregaUnica, valorPortoBeloDoForm]);
 
   // Sábado: todas as entregas são do Bruno no período da Manhã
   const isSabado = (dateStr) => {
@@ -1293,13 +1312,20 @@ export default function EditarRomaneio() {
     const toastId = toast.loading('Salvando alterações...');
 
     try {
-      // Verificar se número de requisição já existe (mas ignorar o próprio registro)
-      const { data: existe } = await supabase
-        .from('entregas')
-        .select('id')
-        .eq('requisicao', formData.numero_requisicao)
-        .neq('id', entregaId)
-        .maybeSingle();
+      const nomeMotoboyFinal = formData.motoboy === 'Outro' ? formData.motoboy_outro_nome.trim() : formData.motoboy;
+
+      // Ao mesmo tempo: se a requisição já existe (ignorando o próprio registro) e o ID do motoboy
+      const [{ data: existe }, buscaMotoboy] = await Promise.all([
+        supabase
+          .from('entregas')
+          .select('id')
+          .eq('requisicao', formData.numero_requisicao)
+          .neq('id', entregaId)
+          .maybeSingle(),
+        nomeMotoboyFinal
+          ? supabase.from('motoboys').select('id').eq('nome', nomeMotoboyFinal).limit(1)
+          : { data: [] }
+      ]);
 
       if (existe) {
         toast.error('Já existe um romaneio com esse número de requisição!', { id: toastId });
@@ -1323,18 +1349,11 @@ export default function EditarRomaneio() {
 
       // Buscar ID do motoboy pelo nome (para "Outro", usa o nome digitado e cria o registro se necessário)
       let motoboyId = null;
-      const nomeMotoboyFinal = formData.motoboy === 'Outro' ? formData.motoboy_outro_nome.trim() : formData.motoboy;
       if (nomeMotoboyFinal) {
-        const { data: motoboyData, error: motoboyError } = await supabase
-          .from('motoboys')
-          .select('id')
-          .eq('nome', nomeMotoboyFinal)
-          .limit(1);
-
-        if (motoboyError) {
-          console.error('Erro ao buscar motoboy:', motoboyError);
+        if (buscaMotoboy.error) {
+          console.error('Erro ao buscar motoboy:', buscaMotoboy.error);
         }
-        motoboyId = motoboyData?.[0]?.id || null;
+        motoboyId = buscaMotoboy.data?.[0]?.id || null;
 
         if (!motoboyId && formData.motoboy === 'Outro') {
           const { data: novoMotoboy, error: novoMotoboyError } = await supabase
@@ -1392,7 +1411,8 @@ export default function EditarRomaneio() {
       if (error) throw error;
 
       // Atualizar valores de entregas do Bruno (promover ou rebaixar entrega única por período)
-      if (formData.motoboy === 'Bruno' && motoboyId) {
+      const ajustarEntregaUnica = async () => {
+        if (formData.motoboy !== 'Bruno' || !motoboyId) return;
         try {
           // Buscar entregas do Bruno no mesmo período
           const { data: entregasDoPeriodo } = await supabase
@@ -1402,39 +1422,64 @@ export default function EditarRomaneio() {
             .eq('data_entrega', formData.data_entrega)
             .eq('periodo', formData.periodo);
 
-          if (entregasDoPeriodo && entregasDoPeriodo.length > 0) {
-            // Entrega única = apenas 1 entrega no período
-            const ehUnica = entregasDoPeriodo.length === 1;
+          if (!entregasDoPeriodo?.length) return;
 
-            for (const entrega of entregasDoPeriodo) {
-              // Se o valor desta entrega acabou de ser digitado a mao, a
-              // tabela nao pode desfazer isso logo depois de salvar. As
-              // OUTRAS entregas do Bruno continuam sendo ajustadas normalmente.
-              if (entrega.id === entregaId && valorEditadoAMaoRef.current) continue;
+          // Entrega única = apenas 1 entrega no período
+          const ehUnica = entregasDoPeriodo.length === 1;
 
-              const valorUnico = VALORES_ENTREGA_UNICA_BRUNO[entrega.regiao];
-              const valorNormal = VALORES_ENTREGA['Bruno']?.[entrega.regiao];
-              if (!valorUnico || !valorNormal) continue;
+          await Promise.all(entregasDoPeriodo.map(async (entrega) => {
+            // Se o valor desta entrega acabou de ser digitado a mao, a
+            // tabela nao pode desfazer isso logo depois de salvar. As
+            // OUTRAS entregas do Bruno continuam sendo ajustadas normalmente.
+            if (entrega.id === entregaId && valorEditadoAMaoRef.current) return;
 
-              if (ehUnica && entrega.valor === valorNormal) {
-                // Promover para entrega única
-                await supabase
-                  .from('entregas')
-                  .update({ valor: valorUnico })
-                  .eq('id', entrega.id);
-              } else if (!ehUnica && entrega.valor === valorUnico) {
-                // Rebaixar para valor normal
-                await supabase
-                  .from('entregas')
-                  .update({ valor: valorNormal })
-                  .eq('id', entrega.id);
-              }
-            }
-          }
+            const valorUnico = VALORES_ENTREGA_UNICA_BRUNO[entrega.regiao];
+            const valorNormal = VALORES_ENTREGA['Bruno']?.[entrega.regiao];
+            if (!valorUnico || !valorNormal) return;
+            // Porto Belo segue a regra própria, aplicada em separado
+            if (entrega.regiao === 'PORTO BELO' && regraPortoBeloVale(formData.data_entrega)) return;
+
+            // Promover para entrega única ou rebaixar para valor normal
+            const novoValor = ehUnica && entrega.valor === valorNormal ? valorUnico
+              : !ehUnica && entrega.valor === valorUnico ? valorNormal
+              : null;
+            if (novoValor === null) return;
+
+            await supabase
+              .from('entregas')
+              .update({ valor: novoValor })
+              .eq('id', entrega.id);
+          }));
         } catch (err) {
           console.error('Erro ao atualizar entregas únicas do Bruno:', err);
         }
-      }
+      };
+
+      // Porto Belo: ajustar o período novo e também o antigo, caso a entrega tenha saído dele
+      const ajustarValorPortoBelo = async () => {
+        try {
+          const ignorarId = valorEditadoAMaoRef.current ? entregaId : undefined;
+          const novo = formData.motoboy === 'Bruno' && motoboyId
+            ? { motoboyId, data: formData.data_entrega, periodo: formData.periodo }
+            : null;
+          const antes = grupoOriginalRef.current;
+          const mesmoGrupo = novo && antes?.motoboyId === novo.motoboyId &&
+            antes?.data === novo.data && antes?.periodo === novo.periodo;
+
+          const tarefas = [];
+          if (novo) tarefas.push(ajustarPortoBelo(supabase, { ...novo, ignorarId }));
+          if (antes?.motoboyNome === 'Bruno' && !mesmoGrupo) {
+            tarefas.push(ajustarPortoBelo(supabase, { ...antes, ignorarId }));
+          }
+          await Promise.all(tarefas);
+        } catch (err) {
+          console.error('Erro ao ajustar valores de Porto Belo:', err);
+          toast.warning('Confira o valor das entregas de Porto Belo deste período');
+        }
+      };
+
+      // Os dois ajustes mexem em entregas diferentes, então vão juntos
+      await Promise.all([ajustarEntregaUnica(), ajustarValorPortoBelo()]);
 
       // Invalidar queries relevantes
       // Remove o cache dos detalhes deste romaneio para que a tela de detalhes
@@ -1453,8 +1498,8 @@ export default function EditarRomaneio() {
         });
       }
 
-      // Aguardar um pouco antes de navegar para o usuário ver o toast
-      setTimeout(() => navigate(-1), 800);
+      // O aviso continua aparecendo na tela seguinte, então não precisa esperar
+      navigate(-1);
     } catch (error) {
       console.error('Erro ao criar romaneio:', error);
       toast.error('Erro ao criar romaneio: ' + error.message, { id: toastId });

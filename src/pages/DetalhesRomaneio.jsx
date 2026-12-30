@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { supabase } from "@/api/supabaseClient";
+import { ajustarPortoBelo, regraPortoBeloVale } from '@/lib/valorPortoBelo';
 import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -222,15 +223,17 @@ export default function DetalhesRomaneio() {
       }
 
 
-      // Buscar clientes adicionais se houver
-      let clientesAdicionais = [];
-      if (data.clientes_adicionais && data.clientes_adicionais.length > 0) {
-        const { data: clientesData } = await supabase
-          .from('clientes')
-          .select('id, nome, telefone')
-          .in('id', data.clientes_adicionais);
-        clientesAdicionais = clientesData || [];
-      }
+      // Clientes adicionais e nome do atendente, buscados ao mesmo tempo
+      const idsAdicionais = data.clientes_adicionais || [];
+      const [resClientes, resAtendente] = await Promise.all([
+        idsAdicionais.length
+          ? supabase.from('clientes').select('id, nome, telefone').in('id', idsAdicionais)
+          : { data: [] },
+        data.atendente_id
+          ? supabase.from('usuarios').select('id, usuario').eq('id', data.atendente_id).single()
+          : { data: null }
+      ]);
+      const clientesAdicionais = resClientes.data || [];
 
       // Priorizar dados do snapshot de endereço
       const enderecoDisplay = data.endereco_logradouro
@@ -246,18 +249,8 @@ export default function DetalhesRomaneio() {
           }
         : data.endereco;
 
-      // Buscar informações do atendente se houver
-      let atendenteNome = data.atendente || null; // campo texto salvo na criação
-      if (data.atendente_id) {
-        const { data: atendenteData } = await supabase
-          .from('usuarios')
-          .select('id, usuario')
-          .eq('id', data.atendente_id)
-          .single();
-        if (atendenteData) {
-          atendenteNome = atendenteData.usuario;
-        }
-      }
+      // campo texto salvo na criação, ou o nome atual do usuário
+      const atendenteNome = resAtendente.data?.usuario || data.atendente || null;
 
       return {
         ...data,
@@ -369,6 +362,20 @@ export default function DetalhesRomaneio() {
 
       if (error) throw error;
 
+      // Porto Belo: a cópia conta como mais uma entrega do Bruno no período
+      if (romaneio.motoboy?.nome === 'Bruno') {
+        try {
+          await ajustarPortoBelo(supabase, {
+            motoboyId: romaneio.motoboy_id,
+            data: romaneio.data_entrega,
+            periodo: romaneio.periodo
+          });
+        } catch (err) {
+          console.error('Erro ao ajustar valores de Porto Belo:', err);
+          toast.warning('Confira o valor das entregas de Porto Belo deste período');
+        }
+      }
+
       toast.success('Romaneio duplicado com sucesso!');
       navigate(`/detalhes-romaneio?id=${data.id}`);
     } catch (error) {
@@ -440,19 +447,17 @@ export default function DetalhesRomaneio() {
       // Após excluir, verificar se as entregas restantes do Bruno devem virar entrega única
       if (motoboyNome === 'Bruno' && motoboyId && dataEntrega) {
         try {
-          const { count: countManha } = await supabase
+          const contarPeriodo = (periodo) => supabase
             .from('entregas')
             .select('*', { count: 'exact', head: true })
             .eq('motoboy_id', motoboyId)
             .eq('data_entrega', dataEntrega)
-            .eq('periodo', 'Manhã');
+            .eq('periodo', periodo);
 
-          const { count: countTarde } = await supabase
-            .from('entregas')
-            .select('*', { count: 'exact', head: true })
-            .eq('motoboy_id', motoboyId)
-            .eq('data_entrega', dataEntrega)
-            .eq('periodo', 'Tarde');
+          const [{ count: countManha }, { count: countTarde }] = await Promise.all([
+            contarPeriodo('Manhã'),
+            contarPeriodo('Tarde')
+          ]);
 
           // Se ambos períodos têm no máximo 1 entrega, são entregas únicas
           if (countManha <= 1 && countTarde <= 1) {
@@ -463,20 +468,32 @@ export default function DetalhesRomaneio() {
               .eq('data_entrega', dataEntrega);
 
             if (entregasRestantes) {
-              for (const entrega of entregasRestantes) {
+              await Promise.all(entregasRestantes.map(async (entrega) => {
                 const valorUnico = VALORES_UNICA_BRUNO[entrega.regiao];
                 const valorNormal = VALORES_NORMAIS_BRUNO[entrega.regiao];
+                // Porto Belo segue a regra própria, aplicada logo abaixo
+                if (entrega.regiao === 'PORTO BELO' && regraPortoBeloVale(dataEntrega)) return;
                 if (valorUnico && valorNormal && entrega.valor === valorNormal) {
                   await supabase
                     .from('entregas')
                     .update({ valor: valorUnico })
                     .eq('id', entrega.id);
                 }
-              }
+              }));
             }
           }
         } catch (err) {
           console.error('Erro ao atualizar entregas únicas do Bruno:', err);
+        }
+
+        // Porto Belo: excluir uma entrega (ex.: a de Itapema) pode mudar o valor
+        try {
+          await ajustarPortoBelo(supabase, {
+            motoboyId, data: dataEntrega, periodo: romaneio.periodo
+          });
+        } catch (err) {
+          console.error('Erro ao ajustar valores de Porto Belo:', err);
+          toast.warning('Confira o valor das entregas de Porto Belo deste período');
         }
       }
 

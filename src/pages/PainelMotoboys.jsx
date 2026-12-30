@@ -109,7 +109,7 @@ export default function PainelMotoboys() {
   const nomeMotoboyUsuario = user?.usuario;
 
   // Buscar lista de motoboys
-  const { data: motoboys = [] } = useQuery({
+  const { data: motoboys = [], isLoading: carregandoMotoboys } = useQuery({
     queryKey: ['motoboys-lista'],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -140,8 +140,10 @@ export default function PainelMotoboys() {
   }, [motoboys, motoboyId, isMotoboy, user?.id]);
 
   // Buscar entregas do motoboy
-  const { data: todasEntregasRaw = [], isLoading } = useQuery({
-    queryKey: ['entregas-motoboy-all'],
+  const { data: todasEntregasRaw = [], isLoading: carregandoEntregas } = useQuery({
+    queryKey: ['entregas-motoboy-all', motoboyId],
+    // Só depois de saber qual é o motoboy
+    enabled: !!motoboyId,
     queryFn: async () => {
       const data = await fetchAllRows((from, to) =>
         supabase
@@ -153,7 +155,9 @@ export default function PainelMotoboys() {
             motoboy:motoboys(id, nome)
           `)
           .eq('tipo', 'moto')
+          .eq('motoboy_id', motoboyId)
           .order('data_entrega', { ascending: true })
+          .order('id')
           .range(from, to)
       );
       return data;
@@ -161,6 +165,8 @@ export default function PainelMotoboys() {
     refetchOnMount: 'always',
     staleTime: 0,
   });
+
+  const isLoading = carregandoMotoboys || carregandoEntregas;
 
   // Filtrar entregas pelo motoboy selecionado
   const todasEntregas = todasEntregasRaw.filter(e => e.motoboy?.id === motoboyId);

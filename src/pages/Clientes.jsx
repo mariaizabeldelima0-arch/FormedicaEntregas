@@ -599,13 +599,18 @@ const StatusBadge = ({ status }) => {
   );
 };
 
+// Guarda a última lista carregada: ao voltar para a tela, ela aparece na hora
+let listaGuardada = [];
+
 export default function Clientes() {
   const navigate = useNavigate();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingCliente, setEditingCliente] = useState(null);
   const [searchTerm, setSearchTerm] = useState("");
-  const [clientes, setClientes] = useState([]);
-  const [loading, setLoading] = useState(true);
+  // Quantos clientes a lista desenha de cada vez (a busca procura em todos)
+  const [limiteLista, setLimiteLista] = useState(100);
+  const [clientes, setClientes] = useState(listaGuardada);
+  const [loading, setLoading] = useState(listaGuardada.length === 0);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [clienteToDelete, setClienteToDelete] = useState(null);
 
@@ -615,36 +620,67 @@ export default function Clientes() {
   const [loadingEntregas, setLoadingEntregas] = useState(false);
   const [buscaEntregas, setBuscaEntregas] = useState("");
 
+  // Primeiro mostra os 100 primeiros clientes; o restante chega por trás
+  const [carregandoResto, setCarregandoResto] = useState(false);
+  const ultimaBuscaRef = React.useRef(0);
+
+  const buscarLote = async (de, ate) => {
+    const { data, error } = await supabase
+      .from('clientes')
+      .select('*, enderecos (*)')
+      .order('nome', { ascending: true })
+      .order('id')
+      .range(de, ate);
+
+    if (error) throw error;
+    return data || [];
+  };
+
   const loadClientes = async () => {
-    setLoading(true);
+    // Se outra busca começar antes desta terminar, esta é ignorada
+    const numeroDaBusca = ++ultimaBuscaRef.current;
+    // Já havendo lista, ela continua na tela e só troca quando a nova vier completa
+    const primeiraVez = clientes.length === 0;
+    if (primeiraVez) setLoading(true);
     try {
-      let allClientes = [];
-      let from = 0;
+      const PRIMEIROS = 100;
       const BATCH = 1000;
+      let allClientes = await buscarLote(0, PRIMEIROS - 1);
+      if (numeroDaBusca !== ultimaBuscaRef.current) return;
 
-      while (true) {
-        const { data, error } = await supabase
-          .from('clientes')
-          .select('*, enderecos (*)')
-          .order('nome', { ascending: true })
-          .range(from, from + BATCH - 1);
-
-        if (error) throw error;
-        allClientes = allClientes.concat(data || []);
-        if (!data || data.length < BATCH) break;
-        from += BATCH;
-      }
-
-      setClientes(allClientes);
+      const temMais = allClientes.length === PRIMEIROS;
 
       if (allClientes.length > 0 && !clienteSelecionado) {
         handleSelectCliente(allClientes[0]);
       }
+
+      if (temMais) {
+        if (primeiraVez) {
+          setCarregandoResto(true);
+          setClientes(allClientes);
+          setLoading(false);
+        }
+
+        let from = PRIMEIROS;
+        while (true) {
+          const lote = await buscarLote(from, from + BATCH - 1);
+          if (numeroDaBusca !== ultimaBuscaRef.current) return;
+          allClientes = allClientes.concat(lote);
+          if (lote.length < BATCH) break;
+          from += BATCH;
+        }
+      }
+
+      listaGuardada = allClientes;
+      setClientes(allClientes);
     } catch (error) {
       console.error('Erro ao carregar clientes:', error);
       toast.error('Erro ao carregar clientes');
     } finally {
-      setLoading(false);
+      if (numeroDaBusca === ultimaBuscaRef.current) {
+        setLoading(false);
+        setCarregandoResto(false);
+      }
     }
   };
 
@@ -689,7 +725,7 @@ export default function Clientes() {
     setLoadingEntregas(true);
     try {
       // Buscar entregas onde o cliente é o principal
-      const { data: entregasPrincipal, error: errorPrincipal } = await supabase
+      const buscaPrincipal = supabase
         .from('entregas')
         .select(`
           *,
@@ -700,11 +736,9 @@ export default function Clientes() {
         .eq('cliente_id', clienteId)
         .order('data_entrega', { ascending: false });
 
-      if (errorPrincipal) throw errorPrincipal;
-
       // Buscar entregas onde o cliente está nos clientes_adicionais
       // Usar filtro com sintaxe PostgREST para arrays
-      const { data: entregasAdicional, error: errorAdicional } = await supabase
+      const buscaAdicional = supabase
         .from('entregas')
         .select(`
           *,
@@ -712,9 +746,16 @@ export default function Clientes() {
           endereco:enderecos(id, logradouro, numero, bairro, cidade, complemento),
           motoboy:motoboys(id, nome)
         `)
-        .not('clientes_adicionais', 'is', null)
+        .contains('clientes_adicionais', JSON.stringify([clienteId]))
         .order('data_entrega', { ascending: false });
 
+      // As duas buscas vão ao mesmo tempo
+      const [
+        { data: entregasPrincipal, error: errorPrincipal },
+        { data: entregasAdicional, error: errorAdicional }
+      ] = await Promise.all([buscaPrincipal, buscaAdicional]);
+
+      if (errorPrincipal) throw errorPrincipal;
       if (errorAdicional) throw errorAdicional;
 
       // Filtrar entregas que contêm o cliente no array clientes_adicionais
@@ -796,7 +837,8 @@ export default function Clientes() {
       const { data: entregasComAdicionais, error: entregasAdicionalError } = await supabase
         .from('entregas')
         .select('id, clientes_adicionais')
-        .not('clientes_adicionais', 'is', null);
+        .contains('clientes_adicionais', JSON.stringify([clienteToDelete.id]))
+        .limit(1);
 
       if (entregasAdicionalError) throw entregasAdicionalError;
 
@@ -985,7 +1027,7 @@ export default function Clientes() {
                 <Input
                   placeholder="Buscar cliente..."
                   value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
+                  onChange={(e) => { setSearchTerm(e.target.value); setLimiteLista(100); }}
                   className="pl-10"
                 />
               </div>
@@ -1005,11 +1047,13 @@ export default function Clientes() {
                 </div>
               ) : filteredClientes.length === 0 ? (
                 <div className="p-6 text-center text-slate-500">
-                  {searchTerm ? 'Nenhum cliente encontrado' : 'Nenhum cliente cadastrado'}
+                  {carregandoResto
+                    ? 'Ainda carregando os clientes...'
+                    : searchTerm ? 'Nenhum cliente encontrado' : 'Nenhum cliente cadastrado'}
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100 max-h-[calc(100vh-320px)] overflow-y-auto">
-                  {filteredClientes.map((cliente) => (
+                  {filteredClientes.slice(0, limiteLista).map((cliente) => (
                     <div
                       key={cliente.id}
                       onClick={() => handleSelectCliente(cliente)}
@@ -1054,6 +1098,20 @@ export default function Clientes() {
                       </div>
                     </div>
                   ))}
+                  {carregandoResto && (
+                    <div className="p-3 text-center text-sm text-slate-500">
+                      Carregando o restante dos clientes...
+                    </div>
+                  )}
+                  {filteredClientes.length > limiteLista && (
+                    <button
+                      type="button"
+                      onClick={() => setLimiteLista(n => n + 100)}
+                      className="w-full py-3 border border-slate-300 rounded-lg hover:bg-slate-50 text-sm font-medium text-slate-700"
+                    >
+                      Mostrar mais (vendo {limiteLista} de {filteredClientes.length})
+                    </button>
+                  )}
                 </div>
               )}
             </CardContent>
