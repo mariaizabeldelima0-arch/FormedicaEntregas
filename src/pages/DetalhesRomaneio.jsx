@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { supabase } from "@/api/supabaseClient";
+import { ajustarPortoBelo, regraPortoBeloVale } from '@/lib/valorPortoBelo';
 import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -369,6 +370,20 @@ export default function DetalhesRomaneio() {
 
       if (error) throw error;
 
+      // Porto Belo: a cópia conta como mais uma entrega do Bruno no período
+      if (romaneio.motoboy?.nome === 'Bruno') {
+        try {
+          await ajustarPortoBelo(supabase, {
+            motoboyId: romaneio.motoboy_id,
+            data: romaneio.data_entrega,
+            periodo: romaneio.periodo
+          });
+        } catch (err) {
+          console.error('Erro ao ajustar valores de Porto Belo:', err);
+          toast.warning('Confira o valor das entregas de Porto Belo deste período');
+        }
+      }
+
       toast.success('Romaneio duplicado com sucesso!');
       navigate(`/detalhes-romaneio?id=${data.id}`);
     } catch (error) {
@@ -466,6 +481,8 @@ export default function DetalhesRomaneio() {
               for (const entrega of entregasRestantes) {
                 const valorUnico = VALORES_UNICA_BRUNO[entrega.regiao];
                 const valorNormal = VALORES_NORMAIS_BRUNO[entrega.regiao];
+                // Porto Belo segue a regra própria, aplicada logo abaixo
+                if (entrega.regiao === 'PORTO BELO' && regraPortoBeloVale(dataEntrega)) continue;
                 if (valorUnico && valorNormal && entrega.valor === valorNormal) {
                   await supabase
                     .from('entregas')
@@ -477,6 +494,16 @@ export default function DetalhesRomaneio() {
           }
         } catch (err) {
           console.error('Erro ao atualizar entregas únicas do Bruno:', err);
+        }
+
+        // Porto Belo: excluir uma entrega (ex.: a de Itapema) pode mudar o valor
+        try {
+          await ajustarPortoBelo(supabase, {
+            motoboyId, data: dataEntrega, periodo: romaneio.periodo
+          });
+        } catch (err) {
+          console.error('Erro ao ajustar valores de Porto Belo:', err);
+          toast.warning('Confira o valor das entregas de Porto Belo deste período');
         }
       }
 

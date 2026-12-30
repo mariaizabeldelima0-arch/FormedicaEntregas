@@ -3,6 +3,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { toast } from 'sonner';
 import { theme } from '@/lib/theme';
 import { supabase } from '@/api/supabaseClient';
+import { ajustarPortoBelo, regraPortoBeloVale, valorPortoBelo } from '@/lib/valorPortoBelo';
 import { useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '@/contexts/AuthContext';
 import { Plus, ChevronLeft } from 'lucide-react';
@@ -348,6 +349,8 @@ export default function NovoRomaneio() {
 
   // Controle de entrega única para Bruno
   const [isEntregaUnica, setIsEntregaUnica] = useState(false);
+  // Regiões das outras entregas do Bruno no mesmo dia e período (regra de Porto Belo)
+  const [regioesDoPeriodo, setRegioesDoPeriodo] = useState([]);
   const [verificandoEntregaUnica, setVerificandoEntregaUnica] = useState(false);
 
   // Sábado: todas as entregas já nascem com Bruno + Manhã, mesmo vindo de link com data pré-selecionada
@@ -835,15 +838,17 @@ export default function NovoRomaneio() {
       }
 
       // Contar entregas do Bruno na data para o MESMO período
-      const { count: countPeriodo } = await supabase
+      const { data: entregasDoPeriodo } = await supabase
         .from('entregas')
-        .select('*', { count: 'exact', head: true })
+        .select('regiao')
         .eq('motoboy_id', motoboyData.id)
         .eq('data_entrega', data)
         .eq('periodo', periodo);
 
+      setRegioesDoPeriodo((entregasDoPeriodo || []).map(e => e.regiao));
+
       // Só é entrega única se não existe nenhuma entrega no período (a nova será a única)
-      const isUnica = (countPeriodo || 0) === 0;
+      const isUnica = (entregasDoPeriodo || []).length === 0;
       setIsEntregaUnica(isUnica);
       return isUnica;
     } catch (error) {
@@ -861,12 +866,23 @@ export default function NovoRomaneio() {
       verificarEntregaUnicaBruno(formData.data_entrega, formData.periodo, formData.motoboy);
     } else {
       setIsEntregaUnica(false);
+      setRegioesDoPeriodo([]);
     }
   }, [formData.motoboy, formData.data_entrega, formData.periodo]);
+
+  // null = data anterior à regra nova, vale a tabela antiga
+  const valorPortoBeloDoForm = regraPortoBeloVale(formData.data_entrega)
+    ? valorPortoBelo([...regioesDoPeriodo, 'PORTO BELO'])
+    : null;
 
   // Calcular valor automaticamente (considera entrega única para Bruno)
   const calcularValor = (regiao, motoboy, entregaUnica = isEntregaUnica) => {
     if (regiao === 'OUTRO' || !regiao || !motoboy) return 0;
+
+    // Porto Belo com o Bruno tem regra própria (depende de Itapema no período)
+    if (motoboy === 'Bruno' && regiao === 'PORTO BELO' && valorPortoBeloDoForm !== null) {
+      return valorPortoBeloDoForm;
+    }
 
     // Se for Bruno e entrega única, usar tabela especial
     if (motoboy === 'Bruno' && entregaUnica) {
@@ -890,7 +906,7 @@ export default function NovoRomaneio() {
         valor_entrega: novoValor
       }));
     }
-  }, [isEntregaUnica]);
+  }, [isEntregaUnica, valorPortoBeloDoForm]);
 
   // Sábado: todas as entregas são do Bruno no período da Manhã
   const isSabado = (dateStr) => {
@@ -1295,6 +1311,8 @@ export default function NovoRomaneio() {
               for (const entrega of entregasParaAtualizar) {
                 const valorUnico = VALORES_ENTREGA_UNICA_BRUNO[entrega.regiao];
                 const valorNormal = VALORES_ENTREGA['Bruno']?.[entrega.regiao];
+                // Porto Belo segue a regra própria, aplicada logo abaixo
+                if (entrega.regiao === 'PORTO BELO' && regraPortoBeloVale(formData.data_entrega)) continue;
                 // Só atualizar se o valor atual é o de entrega única
                 if (valorUnico && valorNormal && entrega.valor === valorUnico) {
                   await supabase
@@ -1307,6 +1325,19 @@ export default function NovoRomaneio() {
           }
         } catch (err) {
           console.error('Erro ao atualizar entregas únicas do Bruno:', err);
+        }
+
+        // Porto Belo: a nova entrega (ex.: Itapema) pode mudar o valor das outras
+        try {
+          await ajustarPortoBelo(supabase, {
+            motoboyId,
+            data: formData.data_entrega,
+            periodo: formData.periodo,
+            ignorarId: entregasCriadas[0].id // fica o valor mostrado no formulário
+          });
+        } catch (err) {
+          console.error('Erro ao ajustar valores de Porto Belo:', err);
+          toast.warning('Confira o valor das entregas de Porto Belo deste período');
         }
       }
 
