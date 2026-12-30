@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { supabase } from "@/api/supabaseClient";
-import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
+import { useQuery, useQueryClient, useMutation, keepPreviousData } from "@tanstack/react-query";
+import { fetchAllRows } from "@/utils/fetchAllRows";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -81,11 +82,13 @@ export default function Pagamentos() {
   const [formaPagamentoEdit, setFormaPagamentoEdit] = useState('');
   const [pagamentoRecebidoEdit, setPagamentoRecebidoEdit] = useState(false);
 
-  // Buscar todas as entregas para gerenciar pagamentos
-  const { data: entregas = [], isLoading, error: queryError } = useQuery({
-    queryKey: ['pagamentos'],
-    queryFn: async () => {
-      const { data, error } = await supabase
+  // Com um dia escolhido, busca só esse dia; em "Todos" (null), busca o histórico inteiro
+  const dataBuscada = !verTodos && dataSelecionada ? format(dataSelecionada, 'yyyy-MM-dd') : null;
+
+  const { data: entregas = [], isLoading, isPlaceholderData, error: queryError } = useQuery({
+    queryKey: ['pagamentos', 'lista', dataBuscada],
+    queryFn: () => fetchAllRows((from, to) => {
+      let query = supabase
         .from('entregas')
         .select(`
           *,
@@ -93,17 +96,63 @@ export default function Pagamentos() {
           endereco:enderecos(cidade, regiao),
           motoboy:motoboys(nome),
           anexos(id, tipo)
-        `)
-        .order('data_entrega', { ascending: false });
+        `);
 
+      // Entregas sem data continuam aparecendo em qualquer dia, como antes
+      if (dataBuscada) query = query.or(`data_entrega.eq.${dataBuscada},data_entrega.is.null`);
+
+      return query
+        .order('data_entrega', { ascending: false })
+        .order('id')
+        .range(from, to);
+    }),
+    // Mantém a tela montada enquanto carrega outro dia
+    placeholderData: keepPreviousData,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: 'always',
+    staleTime: 0,
+  });
+
+  // O calendário só precisa das datas do mês que está aparecendo
+  const inicioMes = format(startOfMonth(mesAtual), 'yyyy-MM-dd');
+  const fimMes = format(endOfMonth(mesAtual), 'yyyy-MM-dd');
+  const { data: datasDoMes = [] } = useQuery({
+    queryKey: ['pagamentos', 'calendario', inicioMes],
+    queryFn: () => fetchAllRows((from, to) =>
+      supabase
+        .from('entregas')
+        .select('data_entrega')
+        .gte('data_entrega', inicioMes)
+        .lte('data_entrega', fimMes)
+        .order('id')
+        .range(from, to)
+    ),
+    refetchOnMount: 'always',
+    staleTime: 0,
+  });
+
+  // Para a correção automática: as mesmas 1000 entregas mais recentes de antes, só com 3 colunas
+  const { data: paraConferir = [] } = useQuery({
+    queryKey: ['pagamentos-conferencia'],
+    // Só depois que a lista aparecer, para não disputar com ela
+    enabled: !isLoading,
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from('entregas')
+        .select('id, forma_pagamento, pagamento_recebido')
+        .order('data_entrega', { ascending: false });
       if (error) throw error;
       return data || [];
     },
     refetchOnMount: 'always',
-    refetchOnWindowFocus: 'always',
-    staleTime: 0,
     gcTime: 0,
   });
+
+  // Desenha a lista aos poucos, para a tela não travar com muitos cartões
+  const [limite, setLimite] = useState(50);
+  useEffect(() => {
+    setLimite(50);
+  }, [dataBuscada, searchTerm, filtroMotoboy, filtroStatus]);
 
   // Mutation para atualizar pagamento
   const updatePagamentoMutation = useMutation({
@@ -160,11 +209,6 @@ export default function Pagamentos() {
     });
   };
 
-  // Invalidar cache quando componente montar
-  useEffect(() => {
-    queryClient.invalidateQueries({ queryKey: ['pagamentos'] });
-  }, [queryClient]);
-
   // Mutation silenciosa para corrigir pagamentos (sem toast individual)
   const corrigirPagamentoMutation = useMutation({
     mutationFn: async (entregaId) => {
@@ -187,10 +231,9 @@ export default function Pagamentos() {
   useEffect(() => {
     const corrigirPagamentosExistentes = async () => {
       if (jaCorrigiu) return;
-      if (isLoading) return;
-      if (!entregas || entregas.length === 0) return;
+      if (paraConferir.length === 0) return;
 
-      const entregasParaCorrigir = entregas.filter(e => {
+      const entregasParaCorrigir = paraConferir.filter(e => {
         const deveReceber = verificarSeJaRecebido(e.forma_pagamento);
         const aindaNaoRecebido = !e.pagamento_recebido;
         return deveReceber && aindaNaoRecebido;
@@ -231,7 +274,7 @@ export default function Pagamentos() {
     };
 
     corrigirPagamentosExistentes();
-  }, [entregas, isLoading, jaCorrigiu, queryClient]);
+  }, [paraConferir, jaCorrigiu, queryClient]);
 
   // Mostrar erro se houver
   useEffect(() => {
@@ -339,7 +382,10 @@ export default function Pagamentos() {
   };
 
   // Motoboys únicos para o filtro
-  const motoboysUnicos = [...new Set(entregas.map(e => e.motoboy?.nome))].filter(Boolean).sort();
+  const motoboysUnicos = [...new Set([
+    ...entregas.map(e => e.motoboy?.nome),
+    filtroMotoboy !== "todos" ? filtroMotoboy : null
+  ])].filter(Boolean).sort();
 
   // Calendário
   const diasDoMes = eachDayOfInterval({
@@ -351,7 +397,7 @@ export default function Pagamentos() {
   const diasVaziosInicio = Array(primeiroDiaSemana).fill(null);
 
   const contarPagamentosDia = (dia) => {
-    return entregas.filter(e =>
+    return datasDoMes.filter(e =>
       e.data_entrega && isSameDay(parseISO(e.data_entrega), dia)
     ).length;
   };
@@ -631,7 +677,9 @@ export default function Pagamentos() {
 
             {/* Lista de pagamentos */}
             <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-6">
-              {entregasFiltradas.length === 0 ? (
+              {isPlaceholderData ? (
+                <div className="text-center py-12 text-slate-600">Carregando pagamentos...</div>
+              ) : entregasFiltradas.length === 0 ? (
                 <div className="text-center py-12">
                   <DollarSign className="w-16 h-16 text-slate-300 mx-auto mb-4" />
                   <h3 className="text-lg font-semibold text-slate-900 mb-2">
@@ -646,7 +694,7 @@ export default function Pagamentos() {
               ) : (
                 <div>
                   <div className="space-y-3">
-                    {entregasFiltradas.map(entrega => (
+                    {entregasFiltradas.slice(0, limite).map(entrega => (
                       <Link
                         key={entrega.id}
                         to={`/detalhes-romaneio?id=${entrega.id}`}
@@ -714,6 +762,15 @@ export default function Pagamentos() {
                         </div>
                       </Link>
                     ))}
+                    {entregasFiltradas.length > limite && (
+                      <button
+                        type="button"
+                        onClick={() => setLimite(n => n + 50)}
+                        className="w-full py-3 border border-slate-300 rounded-lg hover:bg-slate-50 text-sm font-medium text-slate-700"
+                      >
+                        Mostrar mais (vendo {limite} de {entregasFiltradas.length})
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

@@ -169,7 +169,7 @@ export default function EntregasMoto() {
     },
     onSuccess: (_, { recebida }) => {
       // Recarregar entregas
-      fetchEntregas();
+      loadEntregas({ silencioso: true });
       queryClient.invalidateQueries({ queryKey: ['entregas'] });
       toast.success(recebida ? 'Receita marcada como recebida!' : 'Receita marcada como pendente!');
     },
@@ -208,12 +208,18 @@ export default function EntregasMoto() {
     return days;
   };
 
+  // Em "Por Dia" busca só o dia escolhido; em "Todos" (null) busca o histórico inteiro
+  const dataBuscada = viewMode === 'day' ? selectedDate.toISOString().split('T')[0] : null;
+  const ultimaBuscaRef = React.useRef(0);
+
   // Carregar entregas (com dados de exemplo)
-  const loadEntregas = async () => {
-    setLoading(true);
+  const loadEntregas = async ({ silencioso = false } = {}) => {
+    // Se a pessoa trocar de dia antes da resposta chegar, a resposta antiga é ignorada
+    const numeroDaBusca = ++ultimaBuscaRef.current;
+    if (!silencioso) setLoading(true);
     try {
-      const data = await fetchAllRows((from, to) =>
-        supabase
+      const data = await fetchAllRows((from, to) => {
+        let query = supabase
           .from('entregas')
           .select(`
             *,
@@ -222,23 +228,31 @@ export default function EntregasMoto() {
             motoboy:motoboys(id, nome),
             anexos(id, tipo)
           `)
-          .eq('tipo', 'moto')
-          .order('data_entrega', { ascending: true })
-          .range(from, to)
-      );
+          .eq('tipo', 'moto');
 
-      // Buscar dados dos clientes adicionais e processar snapshot de endereço
-      const entregasComClientesAdicionais = await Promise.all(
-        (data || []).map(async (entrega) => {
-          // Buscar clientes adicionais
-          let clientesAdicionaisData = [];
-          if (entrega.clientes_adicionais && entrega.clientes_adicionais.length > 0) {
-            const { data: clientesData } = await supabase
-              .from('clientes')
-              .select('id, nome, telefone')
-              .in('id', entrega.clientes_adicionais);
-            clientesAdicionaisData = clientesData || [];
-          }
+        if (dataBuscada) query = query.eq('data_entrega', dataBuscada);
+
+        return query
+          .order('data_entrega', { ascending: true })
+          .range(from, to);
+      });
+
+      // Buscar os clientes adicionais de todas as entregas juntos (em lotes de 100)
+      const idsAdicionais = [...new Set((data || []).flatMap(e => e.clientes_adicionais || []))];
+      const clientesPorId = new Map();
+      for (let i = 0; i < idsAdicionais.length; i += 100) {
+        const { data: lote } = await supabase
+          .from('clientes')
+          .select('id, nome, telefone')
+          .in('id', idsAdicionais.slice(i, i + 100));
+        (lote || []).forEach(c => clientesPorId.set(c.id, c));
+      }
+
+      // Juntar os clientes adicionais e processar snapshot de endereço
+      const entregasComClientesAdicionais = (data || []).map((entrega) => {
+          const clientesAdicionaisData = (entrega.clientes_adicionais || [])
+            .map(id => clientesPorId.get(id))
+            .filter(Boolean);
 
           // Priorizar dados do snapshot de endereço
           const enderecoDisplay = entrega.endereco_logradouro
@@ -259,8 +273,7 @@ export default function EntregasMoto() {
             endereco: enderecoDisplay,
             clientes_adicionais_data: clientesAdicionaisData
           };
-        })
-      );
+      });
 
       // Usar dados reais do banco
       const entregasReais = entregasComClientesAdicionais || [];
@@ -520,12 +533,12 @@ export default function EntregasMoto() {
       ];
 
       // Usar apenas dados reais do banco (sem exemplos)
-      setEntregas(entregasReais);
+      if (numeroDaBusca === ultimaBuscaRef.current) setEntregas(entregasReais);
     } catch (error) {
       console.error('Erro ao carregar entregas:', error);
       toast.error('Erro ao carregar entregas');
     } finally {
-      setLoading(false);
+      if (numeroDaBusca === ultimaBuscaRef.current) setLoading(false);
     }
   };
 
@@ -546,9 +559,13 @@ export default function EntregasMoto() {
   };
 
   useEffect(() => {
-    loadEntregas();
     loadUsuarios();
   }, []);
+
+  // Recarrega quando muda o dia ou a visão (Por Dia / Todos)
+  useEffect(() => {
+    loadEntregas();
+  }, [dataBuscada]);
 
   // Função para ordenar entregas
   const ordenarEntregas = (entregas) => {
@@ -1250,7 +1267,7 @@ export default function EntregasMoto() {
                 <CustomDropdown
                   options={[
                     { value: '', label: 'Motoboys' },
-                    ...Array.from(new Set(entregas.map(e => e.motoboy?.nome).filter(Boolean))).map(nome => ({
+                    ...Array.from(new Set([...entregas.map(e => e.motoboy?.nome), filtros.motoboy].filter(Boolean))).map(nome => ({
                       value: nome,
                       label: nome
                     }))
@@ -1263,7 +1280,7 @@ export default function EntregasMoto() {
                 <CustomDropdown
                   options={[
                     { value: '', label: 'Regiões' },
-                    ...Array.from(new Set(entregas.map(e => e.regiao).filter(Boolean))).map(regiao => ({
+                    ...Array.from(new Set([...entregas.map(e => e.regiao), filtros.regiao].filter(Boolean))).map(regiao => ({
                       value: regiao,
                       label: regiao
                     }))

@@ -333,9 +333,22 @@ export default function RomaneiosDoDia() {
 
       if (error) throw error;
 
+      // Buscar os atendentes e os clientes adicionais de todas as entregas juntos
+      const idsAtendentes = [...new Set((data || []).map(e => e.atendente_id).filter(Boolean))];
+      const idsAdicionais = [...new Set((data || []).flatMap(e => e.clientes_adicionais || []))];
+      const [resAtendentes, resAdicionais] = await Promise.all([
+        idsAtendentes.length
+          ? supabase.from('usuarios').select('id, usuario').in('id', idsAtendentes)
+          : { data: [] },
+        idsAdicionais.length
+          ? supabase.from('clientes').select('id, nome, telefone').in('id', idsAdicionais)
+          : { data: [] }
+      ]);
+      const atendentePorId = new Map((resAtendentes.data || []).map(u => [u.id, u.usuario]));
+      const clientePorId = new Map((resAdicionais.data || []).map(c => [c.id, c]));
+
       // Processar dados
-      const romaneiosProcessados = await Promise.all(
-        (data || []).map(async (entrega) => {
+      const romaneiosProcessados = (data || []).map((entrega) => {
           // Priorizar snapshot de endereço
           const enderecoDisplay = entrega.endereco_logradouro
             ? {
@@ -348,28 +361,11 @@ export default function RomaneiosDoDia() {
               }
             : entrega.endereco;
 
-          // Buscar atendente
-          let atendenteNome = entrega.atendente || null;
-          if (entrega.atendente_id) {
-            const { data: atendenteData } = await supabase
-              .from('usuarios')
-              .select('id, usuario')
-              .eq('id', entrega.atendente_id)
-              .single();
-            if (atendenteData) {
-              atendenteNome = atendenteData.usuario;
-            }
-          }
+          const atendenteNome = atendentePorId.get(entrega.atendente_id) || entrega.atendente || null;
 
-          // Buscar clientes adicionais
-          let clientesAdicionais = [];
-          if (entrega.clientes_adicionais && entrega.clientes_adicionais.length > 0) {
-            const { data: clientesData } = await supabase
-              .from('clientes')
-              .select('id, nome, telefone')
-              .in('id', entrega.clientes_adicionais);
-            clientesAdicionais = clientesData || [];
-          }
+          const clientesAdicionais = (entrega.clientes_adicionais || [])
+            .map(id => clientePorId.get(id))
+            .filter(Boolean);
 
           return {
             ...entrega,
@@ -377,8 +373,7 @@ export default function RomaneiosDoDia() {
             atendente_nome: atendenteNome,
             clientesAdicionais
           };
-        })
-      );
+      });
 
       setRomaneios(romaneiosProcessados);
     } catch (error) {

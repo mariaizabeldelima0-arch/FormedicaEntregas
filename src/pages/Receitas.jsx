@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { supabase } from "@/api/supabaseClient";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
+import { fetchAllRows } from "@/utils/fetchAllRows";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
@@ -56,11 +57,14 @@ export default function Receitas() {
   const [arquivoSelecionado, setArquivoSelecionado] = useState(null);
   const [uploading, setUploading] = useState(false);
 
+  // Com um dia escolhido, busca só esse dia; em "Todos" (null), busca o histórico inteiro
+  const dataBuscada = !verTodas && dataSelecionada ? format(dataSelecionada, 'yyyy-MM-dd') : null;
+
   // Buscar entregas com buscar_receita = true
-  const { data: entregas = [], isLoading, error: queryError, refetch } = useQuery({
-    queryKey: ['receitas'],
-    queryFn: async () => {
-      const { data, error } = await supabase
+  const { data: entregas = [], isLoading, isPlaceholderData, error: queryError, refetch } = useQuery({
+    queryKey: ['receitas', 'lista', dataBuscada],
+    queryFn: () => fetchAllRows((from, to) => {
+      let query = supabase
         .from('entregas')
         .select(`
           *,
@@ -69,25 +73,50 @@ export default function Receitas() {
           motoboy:motoboys(nome),
           anexos(id, tipo, url, descricao, created_at)
         `)
-        .eq('buscar_receita', true)
-        .order('data_entrega', { ascending: false });
+        .eq('buscar_receita', true);
 
-      if (error) throw error;
-      return data || [];
-    },
+      // Entregas sem data continuam aparecendo em qualquer dia, como antes
+      if (dataBuscada) query = query.or(`data_entrega.eq.${dataBuscada},data_entrega.is.null`);
+
+      return query
+        .order('data_entrega', { ascending: false })
+        .order('id')
+        .range(from, to);
+    }),
+    // Mantém a tela montada enquanto carrega outro dia
+    placeholderData: keepPreviousData,
     refetchOnMount: 'always',
     refetchOnWindowFocus: 'always',
     refetchOnReconnect: 'always',
     staleTime: 0,
-    gcTime: 0,
     retry: 1,
     retryDelay: 1000,
   });
 
-  // Invalidar cache quando componente montar
+  // O calendário só precisa das datas do mês que está aparecendo
+  const inicioMes = format(startOfMonth(mesAtual), 'yyyy-MM-dd');
+  const fimMes = format(endOfMonth(mesAtual), 'yyyy-MM-dd');
+  const { data: datasDoMes = [] } = useQuery({
+    queryKey: ['receitas', 'calendario', inicioMes],
+    queryFn: () => fetchAllRows((from, to) =>
+      supabase
+        .from('entregas')
+        .select('data_entrega')
+        .eq('buscar_receita', true)
+        .gte('data_entrega', inicioMes)
+        .lte('data_entrega', fimMes)
+        .order('id')
+        .range(from, to)
+    ),
+    refetchOnMount: 'always',
+    staleTime: 0,
+  });
+
+  // Desenha a lista aos poucos, para a tela não travar com muitos cartões
+  const [limite, setLimite] = useState(50);
   useEffect(() => {
-    queryClient.invalidateQueries({ queryKey: ['receitas'] });
-  }, [queryClient]);
+    setLimite(50);
+  }, [dataBuscada, searchTerm, filtroStatus]);
 
   // Mostrar erro se houver
   useEffect(() => {
@@ -224,7 +253,7 @@ export default function Receitas() {
   const recebidas = entregasPorData.filter(e => e.receita_recebida).length;
 
   // Contar receitas por dia - garantir que está pegando o mês atual
-  const receitasPorDia = entregas.reduce((acc, e) => {
+  const receitasPorDia = datasDoMes.reduce((acc, e) => {
     if (e.data_entrega) {
       try {
         const dataEntrega = parseISO(e.data_entrega);
@@ -467,7 +496,7 @@ export default function Receitas() {
                     Tentar Novamente
                   </Button>
                 </div>
-              ) : isLoading ? (
+              ) : isPlaceholderData ? (
                 <div className="text-center py-12">
                   <div className="inline-block w-8 h-8 border-4 border-slate-200 border-t-4 rounded-full animate-spin mb-4"
                     style={{ borderTopColor: '#376295' }}
@@ -488,7 +517,7 @@ export default function Receitas() {
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {receitasFiltradas.map((receita) => (
+                  {receitasFiltradas.slice(0, limite).map((receita) => (
                     <div
                       key={receita.id}
                       onClick={() => navigate(`/detalhes-romaneio?id=${receita.id}`)}
@@ -569,6 +598,15 @@ export default function Receitas() {
                       </div>
                     </div>
                   ))}
+                  {receitasFiltradas.length > limite && (
+                    <button
+                      type="button"
+                      onClick={() => setLimite(n => n + 50)}
+                      className="w-full py-3 border border-slate-300 rounded-lg hover:bg-slate-50 text-sm font-medium text-slate-700"
+                    >
+                      Mostrar mais (vendo {limite} de {receitasFiltradas.length})
+                    </button>
+                  )}
                 </div>
               )}
             </div>

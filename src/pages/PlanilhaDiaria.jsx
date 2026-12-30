@@ -56,13 +56,16 @@ export default function PlanilhaDiaria() {
     navigate(`?${params.toString()}`, { replace: true });
   }, [selectedDate, filtroMotoboy, visualizarTodas]);
 
+  // Com um dia escolhido, busca só esse dia; em "Todas" (null), busca o histórico inteiro
+  const dataBuscada = visualizarTodas ? null : format(selectedDate, 'yyyy-MM-dd');
+
   // Buscar entregas de motoboy
   const { data: romaneios = [], isLoading } = useQuery({
-    queryKey: ['entregas-moto-planilha'],
+    queryKey: ['entregas-moto-planilha', dataBuscada],
     queryFn: async () => {
       try {
-        const data = await fetchAllRows((from, to) =>
-          supabase
+        const data = await fetchAllRows((from, to) => {
+          let query = supabase
             .from('entregas')
             .select(`
               *,
@@ -70,28 +73,33 @@ export default function PlanilhaDiaria() {
               endereco:enderecos(id, logradouro, numero, bairro, cidade, complemento),
               motoboy:motoboys(id, nome)
             `)
-            .eq('tipo', 'moto')
-            .order('data_entrega', { ascending: false })
-            .range(from, to)
-        );
+            .eq('tipo', 'moto');
 
-        // Buscar clientes adicionais para cada entrega
-        const entregasComClientesAdicionais = await Promise.all(
-          (data || []).map(async (entrega) => {
-            let clientesAdicionais = [];
-            if (entrega.clientes_adicionais && entrega.clientes_adicionais.length > 0) {
-              const { data: clientesData } = await supabase
-                .from('clientes')
-                .select('id, nome, telefone')
-                .in('id', entrega.clientes_adicionais);
-              clientesAdicionais = clientesData || [];
-            }
-            return {
-              ...entrega,
-              clientesAdicionais
-            };
-          })
-        );
+          // Entregas sem data continuam aparecendo em qualquer dia, como antes
+          if (dataBuscada) query = query.or(`data_entrega.eq.${dataBuscada},data_entrega.is.null`);
+
+          return query
+            .order('data_entrega', { ascending: false })
+            .range(from, to);
+        });
+
+        // Buscar os clientes adicionais de todas as entregas juntos (em lotes de 100)
+        const idsAdicionais = [...new Set((data || []).flatMap(e => e.clientes_adicionais || []))];
+        const clientesPorId = new Map();
+        for (let i = 0; i < idsAdicionais.length; i += 100) {
+          const { data: lote } = await supabase
+            .from('clientes')
+            .select('id, nome, telefone')
+            .in('id', idsAdicionais.slice(i, i + 100));
+          (lote || []).forEach(c => clientesPorId.set(c.id, c));
+        }
+
+        const entregasComClientesAdicionais = (data || []).map((entrega) => ({
+          ...entrega,
+          clientesAdicionais: (entrega.clientes_adicionais || [])
+            .map(id => clientesPorId.get(id))
+            .filter(Boolean)
+        }));
 
         return entregasComClientesAdicionais || [];
       } catch (error) {
@@ -241,7 +249,10 @@ export default function PlanilhaDiaria() {
   });
 
   // Motoboys únicos
-  const motoboysUnicos = [...new Set(romaneios.map(r => r.motoboy?.nome).filter(Boolean))];
+  const motoboysUnicos = [...new Set([
+    ...romaneios.map(r => r.motoboy?.nome),
+    filtroMotoboy !== "todos" ? filtroMotoboy : null
+  ].filter(Boolean))];
 
   // Função para obter cor da linha baseado no status
   const getRowColor = (status) => {
@@ -359,10 +370,19 @@ export default function PlanilhaDiaria() {
     if (selectedIds.size === 0) return;
 
     // Filtrar apenas entregas que têm valor_venda > 0
-    const idsComValor = Array.from(selectedIds).filter(id => {
-      const entrega = romaneios.find(r => r.id === id);
-      return entrega && entrega.valor_venda > 0;
-    });
+    // Consulta o banco, porque a seleção pode incluir entregas de outro dia
+    const { data: selecionadas, error: erroSelecionadas } = await supabase
+      .from('entregas')
+      .select('id, valor_venda')
+      .in('id', Array.from(selectedIds));
+
+    if (erroSelecionadas) {
+      console.error('Erro ao conferir entregas selecionadas:', erroSelecionadas);
+      toast.error('Erro ao alterar pagamento em lote');
+      return;
+    }
+
+    const idsComValor = (selecionadas || []).filter(e => e.valor_venda > 0).map(e => e.id);
 
     if (idsComValor.length === 0) {
       toast.error('Nenhuma entrega selecionada possui valor a cobrar');
