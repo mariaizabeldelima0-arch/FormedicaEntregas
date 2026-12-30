@@ -223,15 +223,17 @@ export default function DetalhesRomaneio() {
       }
 
 
-      // Buscar clientes adicionais se houver
-      let clientesAdicionais = [];
-      if (data.clientes_adicionais && data.clientes_adicionais.length > 0) {
-        const { data: clientesData } = await supabase
-          .from('clientes')
-          .select('id, nome, telefone')
-          .in('id', data.clientes_adicionais);
-        clientesAdicionais = clientesData || [];
-      }
+      // Clientes adicionais e nome do atendente, buscados ao mesmo tempo
+      const idsAdicionais = data.clientes_adicionais || [];
+      const [resClientes, resAtendente] = await Promise.all([
+        idsAdicionais.length
+          ? supabase.from('clientes').select('id, nome, telefone').in('id', idsAdicionais)
+          : { data: [] },
+        data.atendente_id
+          ? supabase.from('usuarios').select('id, usuario').eq('id', data.atendente_id).single()
+          : { data: null }
+      ]);
+      const clientesAdicionais = resClientes.data || [];
 
       // Priorizar dados do snapshot de endereço
       const enderecoDisplay = data.endereco_logradouro
@@ -247,18 +249,8 @@ export default function DetalhesRomaneio() {
           }
         : data.endereco;
 
-      // Buscar informações do atendente se houver
-      let atendenteNome = data.atendente || null; // campo texto salvo na criação
-      if (data.atendente_id) {
-        const { data: atendenteData } = await supabase
-          .from('usuarios')
-          .select('id, usuario')
-          .eq('id', data.atendente_id)
-          .single();
-        if (atendenteData) {
-          atendenteNome = atendenteData.usuario;
-        }
-      }
+      // campo texto salvo na criação, ou o nome atual do usuário
+      const atendenteNome = resAtendente.data?.usuario || data.atendente || null;
 
       return {
         ...data,
@@ -455,19 +447,17 @@ export default function DetalhesRomaneio() {
       // Após excluir, verificar se as entregas restantes do Bruno devem virar entrega única
       if (motoboyNome === 'Bruno' && motoboyId && dataEntrega) {
         try {
-          const { count: countManha } = await supabase
+          const contarPeriodo = (periodo) => supabase
             .from('entregas')
             .select('*', { count: 'exact', head: true })
             .eq('motoboy_id', motoboyId)
             .eq('data_entrega', dataEntrega)
-            .eq('periodo', 'Manhã');
+            .eq('periodo', periodo);
 
-          const { count: countTarde } = await supabase
-            .from('entregas')
-            .select('*', { count: 'exact', head: true })
-            .eq('motoboy_id', motoboyId)
-            .eq('data_entrega', dataEntrega)
-            .eq('periodo', 'Tarde');
+          const [{ count: countManha }, { count: countTarde }] = await Promise.all([
+            contarPeriodo('Manhã'),
+            contarPeriodo('Tarde')
+          ]);
 
           // Se ambos períodos têm no máximo 1 entrega, são entregas únicas
           if (countManha <= 1 && countTarde <= 1) {
@@ -478,18 +468,18 @@ export default function DetalhesRomaneio() {
               .eq('data_entrega', dataEntrega);
 
             if (entregasRestantes) {
-              for (const entrega of entregasRestantes) {
+              await Promise.all(entregasRestantes.map(async (entrega) => {
                 const valorUnico = VALORES_UNICA_BRUNO[entrega.regiao];
                 const valorNormal = VALORES_NORMAIS_BRUNO[entrega.regiao];
                 // Porto Belo segue a regra própria, aplicada logo abaixo
-                if (entrega.regiao === 'PORTO BELO' && regraPortoBeloVale(dataEntrega)) continue;
+                if (entrega.regiao === 'PORTO BELO' && regraPortoBeloVale(dataEntrega)) return;
                 if (valorUnico && valorNormal && entrega.valor === valorNormal) {
                   await supabase
                     .from('entregas')
                     .update({ valor: valorUnico })
                     .eq('id', entrega.id);
                 }
-              }
+              }));
             }
           }
         } catch (err) {

@@ -4,7 +4,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { theme } from '@/lib/theme';
 import { supabase } from '@/api/supabaseClient';
 import { toast } from 'sonner';
-import { fetchAllRows } from '@/utils/fetchAllRows';
+import { fetchAllRows, fetchAllRowsParalelo } from '@/utils/fetchAllRows';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Dialog,
@@ -109,6 +109,9 @@ function CustomDropdown({ options, value, onChange, placeholder }) {
     </div>
   );
 }
+
+// Guarda a última lista de "Todos": ao voltar para ela, aparece na hora
+let todasGuardadas = null;
 
 // Página de entregas por moto
 export default function EntregasMoto() {
@@ -216,9 +219,19 @@ export default function EntregasMoto() {
   const loadEntregas = async ({ silencioso = false } = {}) => {
     // Se a pessoa trocar de dia antes da resposta chegar, a resposta antiga é ignorada
     const numeroDaBusca = ++ultimaBuscaRef.current;
-    if (!silencioso) setLoading(true);
+    if (!silencioso) {
+      if (!dataBuscada && todasGuardadas) {
+        // Mostra a lista guardada e atualiza por trás
+        setEntregas(todasGuardadas);
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
+    }
     try {
-      const data = await fetchAllRows((from, to) => {
+      // Em "Todos" são muitas páginas, então vêm várias ao mesmo tempo
+      const buscar = dataBuscada ? fetchAllRows : fetchAllRowsParalelo;
+      const data = await buscar((from, to) => {
         let query = supabase
           .from('entregas')
           .select(`
@@ -234,19 +247,22 @@ export default function EntregasMoto() {
 
         return query
           .order('data_entrega', { ascending: true })
+          .order('id')
           .range(from, to);
       });
 
       // Buscar os clientes adicionais de todas as entregas juntos (em lotes de 100)
       const idsAdicionais = [...new Set((data || []).flatMap(e => e.clientes_adicionais || []))];
-      const clientesPorId = new Map();
+      const lotes = [];
       for (let i = 0; i < idsAdicionais.length; i += 100) {
-        const { data: lote } = await supabase
-          .from('clientes')
-          .select('id, nome, telefone')
-          .in('id', idsAdicionais.slice(i, i + 100));
-        (lote || []).forEach(c => clientesPorId.set(c.id, c));
+        lotes.push(idsAdicionais.slice(i, i + 100));
       }
+      const respostas = await Promise.all(lotes.map(ids =>
+        supabase.from('clientes').select('id, nome, telefone').in('id', ids)
+      ));
+      const clientesPorId = new Map(
+        respostas.flatMap(r => r.data || []).map(c => [c.id, c])
+      );
 
       // Juntar os clientes adicionais e processar snapshot de endereço
       const entregasComClientesAdicionais = (data || []).map((entrega) => {
@@ -533,7 +549,10 @@ export default function EntregasMoto() {
       ];
 
       // Usar apenas dados reais do banco (sem exemplos)
-      if (numeroDaBusca === ultimaBuscaRef.current) setEntregas(entregasReais);
+      if (numeroDaBusca === ultimaBuscaRef.current) {
+        if (!dataBuscada) todasGuardadas = entregasReais;
+        setEntregas(entregasReais);
+      }
     } catch (error) {
       console.error('Erro ao carregar entregas:', error);
       toast.error('Erro ao carregar entregas');
@@ -694,6 +713,12 @@ export default function EntregasMoto() {
     return true;
   });
 
+  // Desenha a lista aos poucos, para a tela não travar com muitos cartões
+  const [limite, setLimite] = useState({ manha: 50, tarde: 50 });
+  useEffect(() => {
+    setLimite({ manha: 50, tarde: 50 });
+  }, [dataBuscada, searchTerm, filtroStatus, filtros]);
+
   // Separar e ordenar entregas por período
   const entregasManha = ordenarEntregas(entregasFiltradas.filter(e => e.periodo === 'Manhã'));
   const entregasTarde = ordenarEntregas(entregasFiltradas.filter(e => e.periodo === 'Tarde'));
@@ -759,7 +784,7 @@ export default function EntregasMoto() {
       if (error) throw error;
 
       toast.success('Status alterado com sucesso!', { id: toastId });
-      loadEntregas();
+      loadEntregas({ silencioso: true });
       setDetalhesOpen(false);
     } catch (error) {
       console.error('Erro ao alterar status:', error);
@@ -1345,7 +1370,7 @@ export default function EntregasMoto() {
                         </span>
                       </h2>
                     </div>
-                    {entregasManha.map((entrega) => (
+                    {entregasManha.slice(0, limite.manha).map((entrega) => (
                       <div
                         key={entrega.id}
                         onClick={() => visualizarDetalhes(entrega)}
@@ -1540,6 +1565,15 @@ export default function EntregasMoto() {
                         </div>
                       </div>
                     ))}
+                    {entregasManha.length > limite.manha && (
+                      <button
+                        type="button"
+                        onClick={() => setLimite(l => ({ ...l, manha: l.manha + 50 }))}
+                        className="w-full mt-3 py-3 border border-slate-300 rounded-lg hover:bg-slate-50 text-sm font-medium text-slate-700"
+                      >
+                        Mostrar mais (vendo {limite.manha} de {entregasManha.length})
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -1555,7 +1589,7 @@ export default function EntregasMoto() {
                         </span>
                       </h2>
                     </div>
-                    {entregasTarde.map((entrega) => (
+                    {entregasTarde.slice(0, limite.tarde).map((entrega) => (
                       <div
                         key={entrega.id}
                         onClick={() => visualizarDetalhes(entrega)}
@@ -1750,6 +1784,15 @@ export default function EntregasMoto() {
                         </div>
                       </div>
                     ))}
+                    {entregasTarde.length > limite.tarde && (
+                      <button
+                        type="button"
+                        onClick={() => setLimite(l => ({ ...l, tarde: l.tarde + 50 }))}
+                        className="w-full mt-3 py-3 border border-slate-300 rounded-lg hover:bg-slate-50 text-sm font-medium text-slate-700"
+                      >
+                        Mostrar mais (vendo {limite.tarde} de {entregasTarde.length})
+                      </button>
+                    )}
                   </div>
                 )}
               </>

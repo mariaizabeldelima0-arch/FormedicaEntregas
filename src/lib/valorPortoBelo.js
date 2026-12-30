@@ -39,14 +39,14 @@ export async function ajustarPortoBelo(supabase, { motoboyId, data, periodo, ign
 
   const valor = valorPortoBelo((entregas || []).map(e => e.regiao));
 
-  for (const entrega of entregas || []) {
-    if (entrega.regiao !== 'PORTO BELO' || entrega.id === ignorarId) continue;
-    if (entrega.valor === valor || !VALORES_DO_SISTEMA.includes(entrega.valor)) continue;
+  const aCorrigir = (entregas || []).filter(entrega =>
+    entrega.regiao === 'PORTO BELO' && entrega.id !== ignorarId &&
+    entrega.valor !== valor && VALORES_DO_SISTEMA.includes(entrega.valor)
+  );
 
-    const { error: erroAoSalvar } = await supabase
-      .from('entregas')
-      .update({ valor })
-      .eq('id', entrega.id);
-    if (erroAoSalvar) throw erroAoSalvar;
-  }
+  const respostas = await Promise.all(aCorrigir.map(entrega =>
+    supabase.from('entregas').update({ valor }).eq('id', entrega.id)
+  ));
+  const comErro = respostas.find(r => r.error);
+  if (comErro) throw comErro.error;
 }
